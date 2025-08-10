@@ -1,54 +1,69 @@
 # -*- coding: utf-8 -*-
-import io, os
+# HOTFIX imports to avoid ModuleNotFoundError on Streamlit Cloud when folder layout differs
+import io, os, sys
 from typing import List, Dict, Tuple
 import streamlit as st
 import pandas as pd
 
-# PDF text/table
+# --- Robust local imports ---
+try:
+    from utils.parser import (
+        normalize_product_name,
+        detect_columns_by_name,
+        parse_text_for_records,
+        clean_quantity,
+        try_parse_date,
+        arabic_ui_css
+    )
+except ModuleNotFoundError:
+    # Try relative path tricks
+    HERE = os.path.dirname(__file__)
+    sys.path.append(os.path.join(HERE, "utils"))
+    try:
+        from parser import (
+            normalize_product_name,
+            detect_columns_by_name,
+            parse_text_for_records,
+            clean_quantity,
+            try_parse_date,
+            arabic_ui_css
+        )
+    except ModuleNotFoundError:
+        raise
+
+# Optional libs
 try:
     import pdfplumber
 except Exception:
     pdfplumber = None
 
-# PDF OCR fallback
 try:
     from pdf2image import convert_from_bytes
 except Exception:
     convert_from_bytes = None
 
-# OCR
 try:
     import pytesseract
     from PIL import Image
 except Exception:
     pytesseract, Image = None, None
 
-# DOCX
 try:
     from docx import Document
 except Exception:
     Document = None
 
-from utils.parser import (
-    normalize_product_name,
-    detect_columns_by_name,
-    parse_text_for_records,
-    clean_quantity,
-    try_parse_date,
-    arabic_ui_css
-)
-
 st.set_page_config(page_title="قارئ فواتير المنتجات البترولية", page_icon="⛽", layout="wide")
 st.markdown(arabic_ui_css(), unsafe_allow_html=True)
 st.title("قارئ فواتير الشراء للمنتجات البترولية ⛽")
-st.caption("يدعم PDF الممسوح سكانر عبر OCR تلقائيًا، والصور وملفات Excel/CSV/Word. يستخرج: المنتج • الكمية • تاريخ الشراء • الناقل/المورد، ثم يجمع الإجماليات.")
+st.caption("نسخة Hotfix — معالجة مشكلة الاستيراد على Streamlit Cloud. يدعم OCR لملفات PDF والصور، وملفات Excel/CSV/Word.")
 
 with st.sidebar:
     st.header("المدخلات")
     uploaded_files = st.file_uploader("ارفع ملفات الفواتير", type=["pdf","png","jpg","jpeg","xlsx","xls","csv","docx"], accept_multiple_files=True)
     st.write("---")
     st.subheader("إعدادات")
-    force_ocr = st.toggle("إجبار OCR لملفات PDF", value=False, help="فعّلها إذا كان PDF صورة بالكامل.")
+    force_ocr = st.toggle("إجبار OCR لملفات PDF", value=False)
     st.write("---")
     st.subheader("خريطة أسماء الأعمدة (للجدوال)")
     col_map = {
@@ -78,12 +93,11 @@ def extract_pdf(file_bytes: bytes, force_ocr: bool) -> Tuple[List[Dict], str]:
     recs: List[Dict] = []
     text_all = ""
 
-    # 1) Try pdfplumber (tables + text) if not forcing OCR
     if pdfplumber is not None and not force_ocr:
         try:
-            with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+            import pdfplumber as _pp
+            with _pp.open(io.BytesIO(file_bytes)) as pdf:
                 for page in pdf.pages:
-                    # tables first
                     try:
                         tables = page.extract_tables() or []
                     except Exception:
@@ -108,7 +122,6 @@ def extract_pdf(file_bytes: bytes, force_ocr: bool) -> Tuple[List[Dict], str]:
         except Exception:
             pass
 
-    # 2) If nothing found OR forced, OCR pages
     need_ocr = force_ocr or (len(recs)==0 and (not text_all.strip()))
     if need_ocr and convert_from_bytes is not None and pytesseract is not None:
         try:
@@ -119,7 +132,6 @@ def extract_pdf(file_bytes: bytes, force_ocr: bool) -> Tuple[List[Dict], str]:
         except Exception:
             pass
 
-    # Parse text if we have any
     if text_all.strip():
         recs.extend(parse_text_for_records(text_all))
 
@@ -221,11 +233,11 @@ with c2:
     st.subheader("إجمالي الكميات لكل منتج")
     st.dataframe(totals, use_container_width=True, height=420)
 
-# Export Excel
 def to_excel_bytes(df_detail: pd.DataFrame, df_totals: pd.DataFrame) -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Font, Alignment, Border, Side
     from openpyxl.utils.dataframe import dataframe_to_rows
+    bio = io.BytesIO()
     wb = Workbook()
     ws1 = wb.active; ws1.title="تفاصيل الفواتير"
     ws2 = wb.create_sheet("إجمالي المنتجات")
@@ -239,6 +251,7 @@ def to_excel_bytes(df_detail: pd.DataFrame, df_totals: pd.DataFrame) -> bytes:
         border = Border(left=Side(style="thin"), right=Side(style="thin"), top=Side(style="thin"), bottom=Side(style="thin"))
         for row in ws.iter_rows(min_row=2):
             for cell in row: cell.alignment=align; cell.border=border
+    from openpyxl.utils.dataframe import dataframe_to_rows
     for r in dataframe_to_rows(df_detail, index=False, header=True): ws1.append(r)
     style_header(ws1); style_body(ws1)
     for r in dataframe_to_rows(df_totals, index=False, header=True): ws2.append(r)
@@ -247,8 +260,9 @@ def to_excel_bytes(df_detail: pd.DataFrame, df_totals: pd.DataFrame) -> bytes:
         for col in ws.columns:
             max_len = max(len(str(c.value)) if c.value is not None else 0 for c in col)
             ws.column_dimensions[col[0].column_letter].width = min(max(12, max_len+2), 50)
-    bio = io.BytesIO(); wb.save(bio); bio.seek(0); return bio.read()
+    wb.save(bio); bio.seek(0)
+    return bio.read()
 
 excel_bytes = to_excel_bytes(df, totals)
-st.download_button("تنزيل ملف الإكسل النهائي", data=excel_bytes, file_name=desired_filename, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-st.caption("تلميح: فعّل خيار OCR للـPDF إذا كان الماسح حفظ الفاتورة كصورة. يدعم البرنامج الأرقام العربية والإنجليزية ويطبّع أسماء المنتجات الشائعة.")
+st.download_button("تنزيل ملف الإكسل النهائي", data=excel_bytes, file_name="تجميعة_الفواتير.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+st.caption("Hotfix: تم تحسين استيراد الوحدات. فعّل OCR عند الحاجة. يدعم الأرقام العربية والإنجليزية وتطبيع أسماء المنتجات.")
